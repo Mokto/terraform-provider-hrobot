@@ -129,6 +129,16 @@ type rescueEnv struct {
 	Rescue Rescue `json:"rescue"`
 }
 
+type Firewall struct {
+	ServerNumber int    `json:"server_number"`
+	ServerIP     string `json:"server_ip"`
+	Status       string `json:"status"` // "active" | "disabled" | "in process"
+}
+
+type firewallEnv struct {
+	Firewall Firewall `json:"firewall"`
+}
+
 type VSwitch struct {
 	ID   int    `json:"id"`
 	VLAN int    `json:"vlan"`
