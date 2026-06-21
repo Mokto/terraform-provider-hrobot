@@ -77,28 +77,6 @@ func newMockServer(t *testing.T) (*httptest.Server, *client.Client) {
 		_, _ = w.Write([]byte(`{}`))
 	})
 
-	// /firewall/424242: active until disabled via POST, then reports disabled.
-	disabled := false
-	mux.HandleFunc("/firewall/424242", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			_ = r.ParseForm()
-			if r.Form.Get("status") == "disabled" {
-				disabled = true
-			}
-		}
-		status := "active"
-		if disabled {
-			status = "disabled"
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"firewall": map[string]any{
-				"server_number": 424242,
-				"server_ip":     "192.0.2.10",
-				"status":        status,
-			},
-		})
-	})
-
 	ts := httptest.NewServer(mux)
 
 	base, _ := url.Parse(ts.URL)
@@ -140,30 +118,5 @@ func TestActivateRescueAndReset(t *testing.T) {
 	}
 	if err := cl.Reset(424242, "hw"); err != nil {
 		t.Fatalf("Reset error: %v", err)
-	}
-}
-
-func TestDisableFirewall(t *testing.T) {
-	ts, cl := newMockServer(t)
-	defer ts.Close()
-
-	fw, err := cl.GetFirewall(424242)
-	if err != nil {
-		t.Fatalf("GetFirewall error: %v", err)
-	}
-	if fw.Status != "active" {
-		t.Fatalf("expected active, got %s", fw.Status)
-	}
-
-	if err := cl.DisableFirewall(424242); err != nil {
-		t.Fatalf("DisableFirewall error: %v", err)
-	}
-
-	fw, err = cl.GetFirewall(424242)
-	if err != nil {
-		t.Fatalf("GetFirewall error: %v", err)
-	}
-	if fw.Status != "disabled" {
-		t.Fatalf("expected disabled, got %s", fw.Status)
 	}
 }

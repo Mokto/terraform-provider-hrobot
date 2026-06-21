@@ -271,17 +271,6 @@ func (r *configurationResource) configure(fp []string, ip string, plan configura
 
 func (r *configurationResource) preInstall(fp []string, ip string, plan configurationModel, ctx context.Context) (string, string) {
 
-	// Disable the Robot hardware firewall first so rescue SSH can't be blocked.
-	tflog.Info(ctx, "disabling hardware firewall (allow all)", map[string]interface{}{
-		"server_number": plan.ServerNumber.ValueInt64(),
-	})
-	if err := r.providerData.Client.DisableFirewall(int(plan.ServerNumber.ValueInt64())); err != nil {
-		return "disable firewall failed", err.Error()
-	}
-	tflog.Info(ctx, "hardware firewall disabled", map[string]interface{}{
-		"server_number": plan.ServerNumber.ValueInt64(),
-	})
-
 	tflog.Info(ctx, "activating rescue mode", map[string]interface{}{
 		"server_number":         plan.ServerNumber.ValueInt64(),
 		"authorized_keys_count": len(fp),

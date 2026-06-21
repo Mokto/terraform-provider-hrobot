@@ -264,50 +264,6 @@ func (c *Client) Reset(serverNumber int, typ string) error {
 	return err
 }
 
-func (c *Client) GetFirewall(serverNumber int) (*Firewall, error) {
-	b, err := c.do("GET", fmt.Sprintf("/firewall/%d", serverNumber), nil, 200)
-	if err != nil {
-		return nil, err
-	}
-	var env firewallEnv
-	if err := json.Unmarshal(b, &env); err != nil {
-		return nil, err
-	}
-	return &env.Firewall, nil
-}
-
-// DisableFirewall turns the Robot hardware firewall off ("allow all") and blocks
-// until the switch finishes reconfiguring (status leaves "in process").
-// ponytail: fixed-interval poll, ceiling ~2min; upgrade to backoff if Robot gets slower.
-func (c *Client) DisableFirewall(serverNumber int) error {
-	fw, err := c.GetFirewall(serverNumber)
-	if err != nil {
-		return err
-	}
-	if fw.Status == "disabled" {
-		return nil
-	}
-
-	f := url.Values{}
-	f.Set("status", "disabled")
-	if _, err := c.do("POST", fmt.Sprintf("/firewall/%d", serverNumber), f, 200); err != nil {
-		return err
-	}
-
-	// Robot applies firewall changes asynchronously; poll until settled.
-	for i := 0; i < 24; i++ {
-		fw, err := c.GetFirewall(serverNumber)
-		if err != nil {
-			return err
-		}
-		if fw.Status == "disabled" {
-			return nil
-		}
-		time.Sleep(5 * time.Second)
-	}
-	return fmt.Errorf("firewall for server %d still not disabled after timeout", serverNumber)
-}
-
 func (c *Client) CancelServer(serverNumber int, cancelDate string) error {
 	f := url.Values{}
 	if cancelDate != "" {
