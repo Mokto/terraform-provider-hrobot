@@ -42,6 +42,7 @@ type configurationModel struct {
 	// K3S parameters
 	K3SToken   types.String `tfsdk:"k3s_token"`
 	K3SURL     types.String `tfsdk:"k3s_url"`
+	K3SVersion types.String `tfsdk:"k3s_version"`
 	NodeLabels types.List   `tfsdk:"node_labels"`
 	Taints     types.List   `tfsdk:"taints"`
 	CPUManager types.Bool   `tfsdk:"cpu_manager"`
@@ -99,8 +100,9 @@ func (r *configurationResource) Schema(_ context.Context, _ resource.SchemaReque
 			"filesystem_type": rschema.StringAttribute{Optional: true, Description: "Filesystem type for root partition (default: ext4)"},
 
 			// K3S parameters
-			"k3s_token": rschema.StringAttribute{Required: true, Sensitive: true, Description: "K3S token for joining the cluster"},
-			"k3s_url":   rschema.StringAttribute{Required: true, Description: "K3S server URL (e.g., https://master-ip:6443)"},
+			"k3s_token":   rschema.StringAttribute{Required: true, Sensitive: true, Description: "K3S token for joining the cluster"},
+			"k3s_url":     rschema.StringAttribute{Required: true, Description: "K3S server URL (e.g., https://master-ip:6443)"},
+			"k3s_version": rschema.StringAttribute{Optional: true, Description: "K3S version to install, e.g. \"v1.33.6+k3s1\" (INSTALL_K3S_VERSION). Unset installs whatever get.k3s.io currently serves, which may be newer than the control plane and violate the kubelet version-skew policy."},
 			"node_labels": rschema.ListNestedAttribute{
 				Optional:    true,
 				Description: "List of node labels to apply to this K3S node",
@@ -329,7 +331,10 @@ func (r *configurationResource) Update(ctx context.Context, req resource.UpdateR
 		}
 	}
 
-	if !plan.Version.IsNull() && !plan.Version.IsUnknown() {
+	// Only a *changed* version means "reinstall". Gating on version merely being
+	// set would wipe the node on any unrelated attribute change (adding a label,
+	// a taint, k3s_version...), i.e. the whole fleet on a one-line config edit.
+	if versionChanged {
 		// Get current state to preserve or release IP
 		var versionCurrentState configurationModel
 		resp.Diagnostics.Append(req.State.Get(ctx, &versionCurrentState)...)
@@ -350,7 +355,8 @@ func (r *configurationResource) Update(ctx context.Context, req resource.UpdateR
 			plan.LocalIP = types.StringValue(localIP)
 		}
 
-		summary, err_detail := r.configure(mustStringSliceUpdate(ctx, resp, plan.RescueKeyFPs), plan.ServerIP.ValueString(), plan, ctx)
+		// Version bump means intentional reinstall — force it even if OS is up.
+		summary, err_detail := r.configureForce(mustStringSliceUpdate(ctx, resp, plan.RescueKeyFPs), plan.ServerIP.ValueString(), plan, ctx)
 		if summary != "" {
 			resp.Diagnostics.AddError(summary, err_detail)
 			return

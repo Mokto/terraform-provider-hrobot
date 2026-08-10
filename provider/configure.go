@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -167,7 +168,19 @@ func buildK3SScript(plan configurationModel, ctx context.Context) string {
 		script.WriteString("echo \"✓ VLAN interface $VLAN_IFACE is available\"\n\n")
 	}
 
-	script.WriteString(fmt.Sprintf("curl -sfL https://get.k3s.io | K3S_URL=\"%s\" K3S_TOKEN=%s \\\n", k3sURL, k3sToken))
+	// Pin the version when asked. Unpinned, get.k3s.io serves the newest release,
+	// which a kubelet may not be: it must never be newer than the API server.
+	k3sVersionEnv := ""
+	if !plan.K3SVersion.IsNull() && !plan.K3SVersion.IsUnknown() && plan.K3SVersion.ValueString() != "" {
+		k3sVersionEnv = fmt.Sprintf("INSTALL_K3S_VERSION=%q ", plan.K3SVersion.ValueString())
+		tflog.Info(ctx, "K3S version pinned", map[string]interface{}{
+			"k3s_version": plan.K3SVersion.ValueString(),
+		})
+	} else {
+		tflog.Warn(ctx, "k3s_version not set - installing the latest release from get.k3s.io, which may be newer than the control plane")
+	}
+
+	script.WriteString(fmt.Sprintf("curl -sfL https://get.k3s.io | %sK3S_URL=\"%s\" K3S_TOKEN=%s \\\n", k3sVersionEnv, k3sURL, k3sToken))
 	script.WriteString("  sh -s - \\\n")
 
 	// Add all kubelet arguments
@@ -249,8 +262,16 @@ echo "Docker installation completed"
 }
 
 func (r *configurationResource) configure(fp []string, ip string, plan configurationModel, ctx context.Context) (string, string) {
+	return r.configureWithForce(fp, ip, plan, ctx, false)
+}
 
-	summary, error := r.preInstall(fp, ip, plan, ctx)
+func (r *configurationResource) configureForce(fp []string, ip string, plan configurationModel, ctx context.Context) (string, string) {
+	return r.configureWithForce(fp, ip, plan, ctx, true)
+}
+
+func (r *configurationResource) configureWithForce(fp []string, ip string, plan configurationModel, ctx context.Context, forceReinstall bool) (string, string) {
+
+	summary, error := r.preInstall(fp, ip, plan, ctx, forceReinstall)
 	if error != "" {
 		return summary, error
 	}
@@ -269,7 +290,44 @@ func (r *configurationResource) configure(fp []string, ip string, plan configura
 	return "", ""
 }
 
-func (r *configurationResource) preInstall(fp []string, ip string, plan configurationModel, ctx context.Context) (string, string) {
+// osAlreadyInstalled returns true when the server is already booted into the
+// installed OS (not Hetzner rescue). Rescue environments always expose /.oldroot
+// on the NFS mount; the real OS never does.
+//
+// ponytail: SSH connect timeout is short — if the server is mid-boot or off,
+// this returns false and the caller falls through to the normal rescue+install
+// path, which is always safe.
+func osAlreadyInstalled(ip string, auth sshx.Auth) bool {
+	conn, closeFn, err := sshx.Connect(sshx.Conn{
+		Host:                  ip,
+		User:                  "root",
+		Timeout:               15 * time.Second,
+		Auth:                  auth,
+		InsecureIgnoreHostKey: true,
+	})
+	if err != nil {
+		return false
+	}
+	defer closeFn()
+	out, err := sshx.Run(conn, "test -e /.oldroot && echo rescue || echo os")
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(out) == "os"
+}
+
+func (r *configurationResource) preInstall(fp []string, ip string, plan configurationModel, ctx context.Context, forceReinstall bool) (string, string) {
+
+	// Skip the rescue+installimage cycle if the OS is already booted AND we
+	// aren't being asked to force a reinstall (e.g. version bump).
+	// This prevents a full RAID resync on every retry when only postInstallFirstRun failed.
+	if !forceReinstall && osAlreadyInstalled(ip, sshx.AuthFromAgent()) {
+		tflog.Info(ctx, "OS already installed, skipping rescue+installimage", map[string]interface{}{
+			"server_number": plan.ServerNumber.ValueInt64(),
+			"server_ip":     ip,
+		})
+		return "", ""
+	}
 
 	tflog.Info(ctx, "activating rescue mode", map[string]interface{}{
 		"server_number":         plan.ServerNumber.ValueInt64(),
@@ -326,14 +384,12 @@ func (r *configurationResource) preInstall(fp []string, ip string, plan configur
 		"server_ip":     ip,
 	})
 
-	var auth sshx.Auth
-	if len(fp) > 0 {
-		tflog.Info(ctx, "establishing SSH connection with agent")
-		auth = sshx.AuthFromAgent()
-	} else {
+	if len(fp) == 0 {
 		return "no ssh keys", "At least one rescue_authorized_key_fingerprint is required for SSH access"
 	}
-	conn, closeFn, err := sshx.Connect(sshx.Conn{Host: ip, User: "root", Timeout: 3 * time.Minute, Auth: auth, InsecureIgnoreHostKey: true})
+	tflog.Info(ctx, "establishing SSH connection with agent")
+	connAuth := sshx.AuthFromAgent()
+	conn, closeFn, err := sshx.Connect(sshx.Conn{Host: ip, User: "root", Timeout: 3 * time.Minute, Auth: connAuth, InsecureIgnoreHostKey: true})
 	if err != nil {
 		return "ssh connect", err.Error()
 	}
@@ -765,8 +821,11 @@ WantedBy=multi-user.target
 		"server_ip":     ip,
 	})
 
-	// Establish new SSH connection for post-reboot tasks
-	postRebootConn, postRebootCloseFn, err := sshx.Connect(sshx.Conn{Host: ip, User: "root", Timeout: 3 * time.Minute, Auth: auth, InsecureIgnoreHostKey: true})
+	// Establish new SSH connection for post-reboot tasks.
+	// waitTCP only proves something is listening on 22; sshd routinely accepts the
+	// connection and resets it mid-handshake while the host is still coming up, so
+	// a single attempt here fails the whole apply after a successful install.
+	postRebootConn, postRebootCloseFn, err := connectWithRetry(ip, auth, 10*time.Minute)
 	if err != nil {
 		return "post-reboot ssh connect", err.Error()
 	}
@@ -780,7 +839,7 @@ WantedBy=multi-user.target
 
 	waitForInitScript := `
 #!/bin/bash
-MAX_WAIT=300  # 5 minutes max
+MAX_WAIT=900  # 15 minutes max
 ELAPSED=0
 
 echo "Waiting for initialize-firstboot.service to complete..."
@@ -819,39 +878,48 @@ exit 1
 `
 
 	if _, err := sshx.Run(postRebootConn, waitForInitScript); err != nil {
-		tflog.Warn(ctx, "initialization script did not complete successfully", map[string]interface{}{
-			"server_number": plan.ServerNumber.ValueInt64(),
-			"error":         err.Error(),
-		})
-		// Don't fail - continue anyway, we'll check network connectivity next
+		return "initialize-firstboot failed", fmt.Sprintf("initialize-firstboot.service did not complete: %v", err)
 	}
 
-	// Wait for ping to 10.0.0.120 to succeed
-	pingScript := `
+	// Derive ping target from k3s_url (host portion) to verify VLAN connectivity.
+	pingTarget := ""
+	if !plan.K3SURL.IsNull() && !plan.K3SURL.IsUnknown() {
+		if u, err := url.Parse(plan.K3SURL.ValueString()); err == nil {
+			pingTarget = u.Hostname()
+		}
+	}
+	if pingTarget != "" {
+		pingScript := fmt.Sprintf(`
 #!/bin/bash
 PING_COUNT=0
 MAX_PING_ATTEMPTS=60  # 5 minutes max
 
-echo "Waiting for ping to 10.0.0.120 to succeed..."
-while ! ping -c 1 -W 2 10.0.0.120 > /dev/null 2>&1; do
+echo "Waiting for ping to %s to succeed..."
+while ! ping -c 1 -W 2 %s > /dev/null 2>&1; do
     PING_COUNT=$((PING_COUNT + 1))
     if [ $PING_COUNT -ge $MAX_PING_ATTEMPTS ]; then
-        echo "Error: Failed to ping 10.0.0.120 after $MAX_PING_ATTEMPTS attempts"
+        echo "Error: Failed to ping %s after $MAX_PING_ATTEMPTS attempts"
         exit 1
     fi
     echo "Attempt $PING_COUNT/$MAX_PING_ATTEMPTS: Waiting for network connectivity..."
     sleep 5
 done
-echo "✓ Successfully pinged 10.0.0.120, network is ready"
-`
+echo "✓ Successfully pinged %s, network is ready"
+`, pingTarget, pingTarget, pingTarget, pingTarget)
 
-	tflog.Info(ctx, "checking network connectivity to 10.0.0.120", map[string]interface{}{
-		"server_number": plan.ServerNumber.ValueInt64(),
-		"server_ip":     ip,
-	})
+		tflog.Info(ctx, "checking network connectivity", map[string]interface{}{
+			"server_number": plan.ServerNumber.ValueInt64(),
+			"server_ip":     ip,
+			"ping_target":   pingTarget,
+		})
 
-	if _, err := sshx.Run(postRebootConn, pingScript); err != nil {
-		return "ping check failed", err.Error()
+		if _, err := sshx.Run(postRebootConn, pingScript); err != nil {
+			return "ping check failed", fmt.Sprintf("VLAN connectivity to %s failed: %v", pingTarget, err)
+		}
+	} else {
+		tflog.Info(ctx, "skipping ping check: k3s_url not set", map[string]interface{}{
+			"server_number": plan.ServerNumber.ValueInt64(),
+		})
 	}
 
 	// Now run the K3S installation script
