@@ -302,7 +302,9 @@ func (r *configurationResource) preInstall(fp []string, ip string, plan configur
 		"server_number": plan.ServerNumber.ValueInt64(),
 	})
 
-	waitMin := int64(5)
+	// Servers with failed drives can spend ~10min in POST (BIOS times out probing each
+	// dead controller) before PXE even starts, so 5min is not enough to reach rescue.
+	waitMin := int64(15)
 	tflog.Info(ctx, "waiting for SSH to become available", map[string]interface{}{
 		"server_number":   plan.ServerNumber.ValueInt64(),
 		"server_ip":       ip,
